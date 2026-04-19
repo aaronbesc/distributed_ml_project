@@ -1,0 +1,622 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.75in,top=0.8in,bottom=0.8in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{setspace}
+\usepackage{natbib}
+\usepackage{titlesec}
+\usepackage{parskip}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\titlespacing*{\subsection}{0pt}{4pt}{2pt}
+\setlength{\parskip}{3pt}
+\setlength{\columnsep}{0.25in}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{2pt}
+
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+\captionsetup{font=small, labelfont=bf}
+
+\title{\textbf{Quantifying Convergence Degradation in Federated Learning\\
+under Controlled Non-IID Client Heterogeneity}\\[4pt]
+\large An Empirical Study via Dirichlet Distribution Shift}
+
+\author{
+Aaron R.\ Beschorner Lira\\
+Department of Computer \& Information Science \& Engineering\\
+University of Florida\\
+\texttt{aaron.beschorner@ufl.edu}
+}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+Statistical heterogeneity is widely known as one of the main obstacles to convergence in federated learning (FL). In practice, clients rarely have data from the same distribution, but most empirical studies either compare only two conditions (IID vs.\ non-IID) or change multiple variables at the same time. This makes it hard to isolate how much heterogeneity alone is responsible for performance drops.
+
+In this paper, we run a controlled study where heterogeneity is treated as a continuous variable, controlled by the Dirichlet concentration parameter $\alpha$. We sweep six values of $\alpha$ from near-IID ($\alpha=100$) to extreme skew ($\alpha=0.01$) and keep all other hyperparameters fixed. We evaluate FedAvg~\citep{mcmahan2017} on MNIST with two models: logistic regression and a small CNN, running a total of 36 experiments (6 $\alpha$ values $\times$ 2 models $\times$ 3 seeds).
+
+Besides standard accuracy and convergence metrics, we propose three additional diagnostics: mean pairwise Jensen-Shannon Divergence (JSD) between client label distributions, mean effective class count, and a round-level client drift norm. We also report the area under the accuracy curve (AUC), which captures cumulative learning efficiency across all rounds. Our results show a non-linear degradation pattern with what appears to be a phase transition near $\alpha \in [0.1, 0.5]$ (corresponding to JSD crossing from 0.39 to 0.73), below which convergence speed drops by more than $15\times$ and round-level variance increases by roughly $500\times$. We also document an unexpected instability where a near-converged CNN model drops 10 percentage points in accuracy mid-training and later recovers. We call this a \emph{catastrophic regression} and link it to a spike in client drift. Finally, we propose a composite stability index $\Psi$ that combines accuracy, convergence speed, and variance into a single score.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Federated Learning (FL)~\citep{mcmahan2017} is a distributed training framework where clients keep their data locally and only share model updates with a central server. The FedAvg algorithm aggregates these updates by computing a weighted average, which is simple and communication-efficient. However, FedAvg runs into serious problems when clients have different data distributions, which is almost always the case in real deployments. For example, patients in different hospitals have different disease distributions~\citep{kairouz2021}, and users on mobile devices have different typing habits and app usage patterns. This is the non-IID problem.
+
+When data is non-IID, clients train toward different local optima, and averaging their updates can pull the global model in conflicting directions. This slows convergence or causes instability~\citep{karimireddy2020}. The community has known about this for a while~\citep{mcmahan2017,zhao2018}, but most papers either compare only IID against one non-IID setting or propose a new algorithm to fix the problem. Very few papers actually measure how degradation changes continuously as heterogeneity increases.
+
+This distinction matters for practitioners. In a real deployment, you do not know in advance how heterogeneous your client data will be. What you want to know is: at what point does heterogeneity become a real problem? Is the degradation gradual or does it happen suddenly past some threshold? And does that threshold change depending on the model you use? Theoretical work~\citep{li2020,karimireddy2020} gives bounds on how much the local and global optima can diverge as a function of gradient heterogeneity, but these bounds are hard to translate into practical guidance. What is more useful is an empirical curve that shows, for a given heterogeneity level, how much accuracy and convergence speed will degrade.
+
+This paper tries to fill that gap. We treat the Dirichlet parameter $\alpha$ as a knob that continuously controls heterogeneity, and we carefully measure multiple metrics across six values of $\alpha$ while keeping everything else constant. We also validate the partitioning using information-theoretic metrics so that the heterogeneity is not just expressed as an abstract parameter but grounded in what actually happens to the data. Our contributions are:
+
+\begin{enumerate}[leftmargin=*, itemsep=1pt]
+  \item \textbf{Controlled degradation curves.} We generate accuracy, convergence speed, variance, drift, and stability curves as functions of $\alpha$ only, isolating the effect of data heterogeneity.
+
+  \item \textbf{Distribution-level metrics.} We use mean pairwise JSD and mean effective class count to measure heterogeneity directly from the data, independent of $\alpha$.
+
+  \item \textbf{Heterogeneity calibration.} We provide a lookup table connecting $\alpha$ values to JSD and effective class count, making it easier for other researchers to interpret and reproduce similar conditions.
+
+  \item \textbf{Client drift tracking.} We record the $\ell_2$ norm of weight updates per round to help explain why the model converges or fails.
+
+  \item \textbf{Catastrophic regression.} We observe and document a phenomenon where a near-converged CNN loses 10 percentage points in a single round under extreme non-IID, linked to an anomalous drift spike.
+
+  \item \textbf{Stability index.} We propose a composite score $\Psi \in [0,1]$ that captures accuracy, speed, and stability in one number.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{FedAvg.}
+McMahan et al.~\citep{mcmahan2017} introduced FedAvg and showed it works well under IID conditions. Under non-IID data, the algorithm can diverge or converge very slowly because of what is called client drift~\citep{karimireddy2020}. The key insight from McMahan et al.\ is that doing multiple local SGD steps before aggregation saves communication rounds, but this benefit comes at the cost of greater divergence between local models when data is heterogeneous.
+
+\paragraph{Algorithms that handle heterogeneity.}
+Several algorithms have been proposed to fix the problems that FedAvg has with non-IID data. FedProx~\citep{li2020} adds a proximal term to the local objective to prevent clients from drifting too far from the global model. SCAFFOLD~\citep{karimireddy2020} uses control variates to correct the drift caused by heterogeneous local updates. FedAdam~\citep{reddi2021} applies adaptive optimization on the server side to stabilize training. These methods can help, but they all assume some prior knowledge of how bad heterogeneity is. Without knowing the baseline degradation curve for plain FedAvg, it is hard to say how much improvement any of them actually provides.
+
+\paragraph{Personalized federated learning.}
+A separate direction acknowledges that converging to a single global model is sometimes the wrong goal when data is highly heterogeneous. Personalized FL methods let each client fine-tune the global model to its local distribution~\citep{kairouz2021}. These approaches can achieve much higher per-client accuracy under extreme non-IID, but they change the objective and the evaluation protocol, which makes direct comparison with FedAvg difficult. Our work focuses on characterizing FedAvg's global-model degradation specifically, which is a necessary baseline before any personalization strategy can be meaningfully evaluated.
+
+\paragraph{Theoretical bounds on heterogeneity.}
+Karimireddy et al.~\citep{karimireddy2020} showed that the optimization error in FedAvg grows with both the number of local epochs $E$ and the degree of gradient divergence between clients. This means more local training makes the heterogeneity problem worse. Li et al.~\citep{li2020} provide convergence bounds for FedProx that depend on a heterogeneity coefficient $\gamma$, which quantifies how far apart local optima can be. Our JSD metric provides an empirical, data-level counterpart to these theoretical heterogeneity measures.
+
+\paragraph{Non-IID benchmarks.}
+Li et al.~\citep{li2022survey} note that most FL papers do not run the kind of controlled sweep over heterogeneity levels that would enable direct method comparison. The LEAF benchmark~\citep{caldas2019leaf} introduced realistic non-IID datasets derived from Reddit and FEMNIST, but heterogeneity in those datasets is fixed and cannot be continuously varied. Yurochkin et al.~\citep{yurochkin2019bayesian} and Hsieh et al.~\citep{hsieh2020quagmire} popularized Dirichlet partitioning precisely because it provides a continuous heterogeneity knob. Zhao et al.~\citep{zhao2018} showed accuracy drops for non-IID MNIST, but only compared two conditions. Our work builds on this by sweeping six $\alpha$ values and, importantly, validating each partition with JSD and effective class count, which most prior studies skip.
+
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Federated Learning Setup}
+
+We simulate synchronous FL with $K=10$ clients. Each communication round $t$ follows Algorithm~\ref{alg:fedavg}. All clients participate in every round (participation rate $= 1.0$), and there is no client dropout or communication failure.
+
+\begin{algorithm}[t]
+\small
+\caption{FedAvg~\citep{mcmahan2017}}
+\label{alg:fedavg}
+\begin{algorithmic}[1]
+\Require initial weights $\mathbf{w}^0$, rounds $T$, clients $K$, local epochs $E$, learning rate $\eta$
+\For{$t = 0, 1, \ldots, T-1$}
+    \State Server broadcasts $\mathbf{w}^t$ to all $K$ clients
+    \For{each client $k \in [K]$ \textbf{in parallel}}
+        \State $\mathbf{w}_k^{t+1} \gets \textsc{LocalTrain}(\mathbf{w}^t, \mathcal{D}_k, E, \eta)$
+    \EndFor
+    \State $\mathbf{w}^{t+1} \gets \sum_k \frac{|\mathcal{D}_k|}{\sum_j |\mathcal{D}_j|} \mathbf{w}_k^{t+1}$
+\EndFor
+\Procedure{LocalTrain}{$\mathbf{w}, \mathcal{D}_k, E, \eta$}
+    \State $\tilde{\mathbf{w}} \gets \mathbf{w}$
+    \For{$e = 1, \ldots, E$}
+        \For{each mini-batch $\mathcal{B} \subseteq \mathcal{D}_k$}
+            \State $\tilde{\mathbf{w}} \gets \tilde{\mathbf{w}} - \eta \nabla \mathcal{L}(\tilde{\mathbf{w}}; \mathcal{B})$
+        \EndFor
+    \EndFor
+    \State \Return $\tilde{\mathbf{w}}$
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Dataset and Models}
+
+\paragraph{Dataset.}
+We use MNIST~\citep{lecun1998}, which has 60,000 training images and 10,000 test images of handwritten digits ($28 \times 28$ grayscale, 10 classes). Images are normalized with mean $\mu = 0.1307$ and standard deviation $\sigma = 0.3081$.
+
+\paragraph{Logistic Regression (LR).}
+A single linear layer from 784 inputs to 10 class outputs (7,850 parameters). This is a convex model with a known accuracy ceiling of about 92-93\% on MNIST~\citep{lecun1998}.
+
+\paragraph{Small CNN.}
+Two convolutional blocks (16 and 32 filters, $5 \times 5$ kernels, ReLU, $2 \times 2$ max-pooling) followed by two fully connected layers (128 units then 10 outputs, approximately 21k parameters). This represents a non-convex deep learning model. Using both a convex and non-convex model lets us study whether the loss landscape affects how heterogeneity translates into training instability.
+
+\subsection{Dirichlet Non-IID Partitioning}
+
+For each class $c$, the proportion of class-$c$ samples assigned to client $k$ is drawn from:
+\[
+  (p_{1c}, \ldots, p_{Kc}) \sim \mathrm{Dir}(\alpha \cdot \mathbf{1}_K).
+\]
+When $\alpha$ is small, the distribution is very skewed and each client gets mostly one or two classes. When $\alpha$ is large, it approaches IID. We use $\alpha \in \{0.01, 0.05, 0.1, 0.5, 1.0, 100.0\}$. At $\alpha = 0.01$, we enforce a minimum of 2 samples per client to avoid empty data loaders during training.
+
+One challenge with $\alpha$ as a heterogeneity measure is that it is not directly interpretable. A reader cannot easily visualize what $\alpha = 0.1$ means in practice. To address this, we compute information-theoretic metrics from the actual partitions and present them alongside the results in Section~\ref{sec:calibration}. This also serves as a reproducibility sanity check.
+
+\subsection{Fixed Hyperparameters}
+
+To make sure any differences we observe come only from heterogeneity, all hyperparameters stay the same in every run:
+
+\begin{center}
+\small
+\begin{tabular}{lc}
+\toprule
+Hyperparameter & Value \\
+\midrule
+Optimizer              & SGD \\
+Learning rate          & 0.01 \\
+Momentum               & 0.9 \\
+Weight decay           & $10^{-4}$ \\
+Batch size             & 256 \\
+Local epochs $E$       & 5 \\
+Communication rounds $T$ & 50 \\
+Clients $K$            & 10 \\
+Participation rate     & 1.0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+We use batch size 256, which is larger than the 10-64 range common in some FL papers. This was necessary to keep training time reasonable on a single GPU. Since the same batch size is used for all $\alpha$ values, the comparison is still fair. The learning rate of 0.01 was chosen based on standard MNIST benchmarks and kept fixed so that any performance differences reflect heterogeneity rather than optimizer tuning.
+
+\subsection{Metrics}
+\label{sec:metrics}
+
+For each run $(m, \alpha, s)$ -- model $m$, concentration $\alpha$, seed $s$ -- we record per round:
+\begin{itemize}[leftmargin=*, itemsep=1pt]
+  \item $\mathrm{Acc}^t$: global test accuracy.
+  \item $\mathcal{L}^t$: global test cross-entropy loss.
+  \item $\bar{\ell}^t$: mean training loss across all clients.
+  \item $\bar{\delta}^t = \frac{1}{K}\sum_k \|\mathbf{w}_k^{t+1} - \mathbf{w}^t\|_2$: mean client drift.
+\end{itemize}
+
+After each full run we compute:
+\begin{itemize}[leftmargin=*, itemsep=1pt]
+  \item \textbf{Final accuracy} $A_f = \mathrm{Acc}^T$.
+  \item \textbf{Convergence round} $t^*$: the first round where $\mathrm{Acc}^t \geq \tau$. We use $\tau = 0.85$ for LR and $\tau = 0.98$ for CNN. If never reached, record $\infty$.
+  \item \textbf{Accuracy variance} $\sigma^2_A = \mathrm{Var}_t(\mathrm{Acc}^t)$: how much the accuracy oscillates across rounds.
+  \item \textbf{AUC}: area under the accuracy curve normalized by $T$, i.e., $\frac{1}{T}\sum_{t=1}^T \mathrm{Acc}^t$. This captures the cumulative learning efficiency rather than just the endpoint.
+\end{itemize}
+
+\paragraph{Distribution metrics (novel contribution).}
+We also measure heterogeneity directly from the data partitions using:
+\begin{itemize}[leftmargin=*, itemsep=1pt]
+  \item \textbf{Mean pairwise JSD}:
+        $\overline{\mathrm{JSD}} = \binom{K}{2}^{-1} \sum_{i<j} \mathrm{JSD}(q_i \| q_j) \in [0,1]$,
+        where $q_k$ is the label distribution of client $k$. A value of 0 means all clients share the same distribution; a value of 1 means fully disjoint.
+  \item \textbf{Effective class count}:
+        $\bar{C}_{\mathrm{eff}} = \frac{1}{K}\sum_k \exp H(q_k)$, where $H$ is Shannon entropy. Under IID, $\bar{C}_{\mathrm{eff}} \approx 10$; under extreme skew, $\bar{C}_{\mathrm{eff}} \to 1$.
+\end{itemize}
+
+\paragraph{Stability index (novel contribution).}
+We define a composite score:
+\[
+  \Psi = \left(A_f \cdot s \cdot \left(1 - \frac{\sigma^2_A}{\sigma^2_{\max}}\right)\right)^{1/3},
+\]
+where $s = 1 - (t^* - 1)/T$ is a normalized convergence speed ($s = 1$ means convergence at round 1; $s = 0$ means no convergence), and $\sigma^2_{\max} = 1/12$ is the maximum possible variance for a quantity bounded in $[0,1]$. Using a geometric mean means that if any one dimension is bad, the whole score goes down. This property is what makes $\Psi$ useful: a model that is fast but unstable, or accurate but slow, gets penalized proportionally.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+All experiments ran on an NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM, CUDA 12.7) with PyTorch 2.7.0. To speed up training, we pre-loaded the entire MNIST dataset into GPU memory as normalized float tensors and replaced the standard PyTorch \texttt{DataLoader} with a custom GPU batch loader that avoids per-sample CPU transforms. The test set evaluation runs with \texttt{torch.no\_grad()} enabled. This setup gave about a $5\times$ speedup compared to standard loading on this hardware.
+
+The full sweep is $2 \times 6 \times 3 = 36$ independent runs. Each $(m, \alpha, s)$ triple uses a fixed random seed for reproducibility. The seed controls both the data partitioning and model initialization. We report the mean, standard deviation, and 95\% confidence interval over the three seeds for each $(m, \alpha)$ pair. Raw per-round CSV files are stored under \texttt{results/raw/<model>/alpha\_<value>/seed\_<n>.csv}, making the results fully reproducible. All code and results are publicly available at \url{https://github.com/aaronbesc/distributed_ml_project}.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Heterogeneity Calibration}
+\label{sec:calibration}
+
+Before looking at training results, it is useful to check that the Dirichlet parameter $\alpha$ actually produces the heterogeneity levels we expect. Table~\ref{tab:calibration} shows the measured JSD and effective class count for each $\alpha$ value. Both metrics are computed directly from the data partitions assigned to clients and are the same for both models since they share the same partitioning (controlled by the random seed).
+
+\begin{table}[t]
+\centering
+\caption{Measured heterogeneity for each $\alpha$ value (mean $\pm$ std over 3 seeds). JSD and $\bar{C}_{\mathrm{eff}}$ are computed from the actual client label distributions.}
+\label{tab:calibration}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+$\alpha$ & JSD & $\bar{C}_{\mathrm{eff}}$ & Regime \\
+\midrule
+0.01  & $0.848 \pm 0.044$ & $2.30 \pm 0.40$ & Extreme skew \\
+0.05  & $0.803 \pm 0.039$ & $2.35 \pm 0.31$ & Severe skew \\
+0.10  & $0.729 \pm 0.011$ & $3.00 \pm 0.17$ & High heterogeneity \\
+0.50  & $0.386 \pm 0.015$ & $6.01 \pm 0.21$ & Moderate \\
+1.00  & $0.251 \pm 0.011$ & $7.23 \pm 0.14$ & Mild \\
+100.0 & $0.003 \pm 0.000$ & $9.95 \pm 0.001$ & Near-IID \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Three things stand out in this table. The JSD changes monotonically with $\alpha$ as expected, confirming that the partitioning works correctly. Even at $\alpha = 0.05$ the mean JSD is still $0.803$, which means clients have nearly disjoint label sets -- practically indistinguishable from $\alpha = 0.01$ in terms of data distribution. The step from $\alpha = 0.5$ to $\alpha = 0.1$ shows the largest JSD jump (from 0.386 to 0.729), and this is also where we observe the sharpest change in training behavior, which we discuss next.
+
+Perhaps the most surprising finding from this table is how heterogeneous $\alpha = 1.0$ still is. With a mean JSD of 0.251 and only 7.23 effective classes out of 10, $\alpha = 1.0$ is far from IID. Some papers describe this as a ``mild'' non-IID setting~\citep{hsieh2020quagmire}, but our data suggests that label skew is still substantial at this value. Practitioners who benchmark at $\alpha = 1.0$ and call it mild may be underestimating the real heterogeneity.
+
+\subsection{Accuracy vs. Communication Rounds}
+
+Figure~\ref{fig:acc_rounds} shows test accuracy over 50 rounds. When $\alpha = 100$ (near-IID), both models converge fast: LR reaches 90.8\% in round 1 and stabilizes at 92.62\% by round 3, and the CNN reaches 99.16\% within 3-4 rounds. As $\alpha$ decreases, convergence slows down and the curves change shape.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/accuracy_vs_rounds_logreg.png}
+    \caption{Logistic Regression}
+  \end{subfigure}
+  \begin{subfigure}[b]{\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/accuracy_vs_rounds_cnn.png}
+    \caption{Small CNN}
+  \end{subfigure}
+  \caption{Global test accuracy over communication rounds. Each curve is the mean of 3 seeds. Color encodes $\alpha$.}
+  \label{fig:acc_rounds}
+\end{figure}
+
+There is an interesting difference between LR and CNN at $\alpha = 0.01$. LR converges slowly but steadily: it starts around 34-54\% depending on the seed and climbs to 83.69\% by round 50 with some oscillation. The CNN has a much more chaotic trajectory. In one run (seed 42), the first five rounds give: 38.2\%, 44.5\%, 53.9\%, 71.4\%, 56.7\%. The model swings back and forth before eventually converging. This kind of behavior is consistent with what we would expect from a non-convex model under conflicting client gradients~\citep{karimireddy2020}.
+
+\paragraph{Catastrophic regression (CNN, $\alpha = 0.01$).}
+One of the more surprising findings in our experiments happens between rounds 34 and 37 for the CNN at $\alpha = 0.01$ (seed 42). The global model drops from about 97\% accuracy back down to 87\%, then recovers over the next few rounds. At the same time, the client drift norm spikes to 1.048 at round 36, compared to an average of around 0.46 in the surrounding rounds. This spike in drift is the most likely explanation: the clients sent updates that pulled the global model in very different directions, destabilizing a model that was almost converged.
+
+We call this a \emph{catastrophic regression}. We did not observe this in the LR experiments or in any CNN run with $\alpha \geq 0.1$. This tells us that extreme non-IID training is not just slow -- it can also be unstable even after the model has nearly converged.
+
+\subsection{Final Accuracy vs. $\alpha$}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/final_accuracy_vs_alpha_logreg.png}
+    \caption{LR}
+  \end{subfigure}
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/final_accuracy_vs_alpha_cnn.png}
+    \caption{CNN}
+  \end{subfigure}
+  \caption{Final test accuracy vs. $\alpha$ (log scale). Error bars show 95\% CIs over 3 seeds.}
+  \label{fig:final_acc}
+\end{figure}
+
+LR final accuracy ranges from 83.69\% at $\alpha = 0.01$ to 92.62\% at $\alpha = 100$, a difference of 8.93 percentage points. The CNN ranges from 97.98\% to 99.16\%, a difference of only 1.18 pp.
+
+The small range for the CNN does not mean that heterogeneity has almost no effect on it. MNIST is a relatively easy task for a CNN, and the model can eventually learn good representations even from very skewed data. Final accuracy at round 50 is a kind of saturated metric here. The real differences show up in convergence speed and variance.
+
+The degradation is non-linear for both models. For LR, accuracy stays roughly stable between $\alpha = 0.5$ and $\alpha = 100$ (91.76\% to 92.62\%), but then drops significantly below $\alpha = 0.5$. Most of the degradation is concentrated in the low-$\alpha$ range.
+
+Another important observation is that the confidence intervals get much wider at low $\alpha$. For LR at $\alpha = 0.01$, the standard deviation is $\pm 2.91$ pp, compared to $\pm 0.08$ pp at $\alpha = 100$. Even more striking: seed 123 at $\alpha = 0.01$ never reaches the 85\% target within 50 rounds, while seeds 42 and 456 do. The same hyperparameters lead to completely different outcomes depending on how the data happened to be assigned. We call this a \emph{stochastic failure mode}, and it is something FL practitioners should be aware of when deploying at high heterogeneity.
+
+\subsection{Convergence Speed}
+\label{sec:conv}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/convergence_round_vs_alpha_logreg.png}
+    \caption{LR ($\tau = 0.85$)}
+  \end{subfigure}
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/convergence_round_vs_alpha_cnn.png}
+    \caption{CNN ($\tau = 0.98$)}
+  \end{subfigure}
+  \caption{Mean convergence round vs. $\alpha$. Runs that never reach $\tau$ are excluded from the mean. Their exclusion is itself a sign of convergence failure.}
+  \label{fig:conv_round}
+\end{figure}
+
+Convergence speed turns out to be the most sensitive metric to heterogeneity. For LR, the model converges at round 1 when $\alpha \geq 0.5$, takes $3.0 \pm 1.0$ rounds at $\alpha = 0.1$, and $20.5 \pm 12.0$ rounds at $\alpha = 0.01$, which is a $20\times$ slowdown. The large standard deviation at $\alpha = 0.01$ is partly because the mean is computed over only 2 of the 3 seeds (seed 123 never converges).
+
+For the CNN, the slowdown is even bigger: from $3.3 \pm 0.6$ rounds at $\alpha = 100$ to $49.5 \pm 0.7$ at $\alpha = 0.01$, a $15\times$ difference. The mean convergence round of 49.5 is almost exactly at our 50-round budget limit. Only 2 of 3 seeds reach the target (seeds 123 and 456 at rounds 50 and 49), while seed 42 ends at 97.78\%, just below the 98\% threshold. We want to be transparent about this: the hardest heterogeneity setting for the CNN has not cleanly converged within our communication budget. More rounds would be needed to fully confirm convergence for all seeds.
+
+\subsection{Round-Level Variance}
+\label{sec:var}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/variance_vs_alpha_logreg.png}
+    \caption{LR}
+  \end{subfigure}
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/variance_vs_alpha_cnn.png}
+    \caption{CNN}
+  \end{subfigure}
+  \caption{Round-level accuracy variance vs. $\alpha$ (log scale).}
+  \label{fig:variance}
+\end{figure}
+
+Variance measures how much the accuracy oscillates from round to round, which reflects training stability. For LR, variance goes from $1.08 \times 10^{-5}$ at $\alpha = 100$ to $5.41 \times 10^{-3}$ at $\alpha = 0.01$, a $500\times$ increase. For the CNN it goes from $4.19 \times 10^{-5}$ to $2.08 \times 10^{-2}$, a $496\times$ increase. The fact that both models show almost the same ratio suggests this is a property of the data distribution, not of the model architecture.
+
+The variance jump between $\alpha = 0.5$ and $\alpha = 0.1$ is particularly sharp for the CNN (from $2.29 \times 10^{-4}$ to $2.25 \times 10^{-3}$, about $10\times$). This is consistent with where we identify the phase transition, and it lines up with the JSD crossing from 0.39 to 0.73 (Table~\ref{tab:calibration}).
+
+\subsection{Client Drift}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/drift_vs_rounds_logreg.png}
+    \caption{LR}
+  \end{subfigure}
+  \begin{subfigure}[b]{\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/drift_vs_rounds_cnn.png}
+    \caption{CNN}
+  \end{subfigure}
+  \caption{Mean client drift norm vs. round. The spike at round 1 for all $\alpha$ values is expected -- it comes from the first gradient steps on a randomly initialized model, not from heterogeneity.}
+  \label{fig:drift}
+\end{figure}
+
+After the round-1 spike (which exists for all $\alpha$ values because the model is randomly initialized), drift settles into a pattern that depends on heterogeneity. When $\alpha \geq 0.5$, drift quickly drops below 0.7 and stabilizes within about 5-10 rounds. When $\alpha = 0.01$, drift stays elevated throughout training: around 0.77-1.08 for LR and 0.33-0.50 for CNN at the final rounds. This persistent high drift means that clients never really align with each other, which explains the slow convergence and instability.
+
+The spike at round 36 ($\bar{\delta} = 1.048$) that corresponds to the catastrophic regression event in the CNN is visible as an unusual jump in an otherwise slowly decreasing drift curve. This observation suggests that drift monitoring could serve as an early warning signal in practice.
+
+\subsection{Cumulative Learning Efficiency (AUC)}
+
+Final accuracy only tells part of the story. A model that converges slowly to a high final accuracy has much worse cumulative performance than one that converges quickly. The area under the accuracy curve (AUC) captures this: it is the average accuracy across all 50 rounds, so a model that hits 90\% at round 5 and stays there scores much better than one that starts at 40\% and slowly climbs.
+
+\begin{table}[t]
+\centering
+\caption{Mean AUC (average accuracy across all rounds) for each $\alpha$ and model.}
+\label{tab:auc}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+$\alpha$ & LR AUC & LR drop & CNN AUC & CNN drop \\
+\midrule
+100.0 & 0.905 & ---   & 0.970 & --- \\
+1.00  & 0.903 & 0.3\% & 0.969 & 0.1\% \\
+0.50  & 0.897 & 0.9\% & 0.967 & 0.3\% \\
+0.10  & 0.861 & 4.9\% & 0.957 & 1.3\% \\
+0.05  & 0.827 & 8.6\% & 0.932 & 3.9\% \\
+0.01  & 0.791 & 12.6\% & 0.878 & 9.5\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:auc} shows that LR loses 12.6\% of its cumulative accuracy from the IID baseline down to $\alpha = 0.01$, while the CNN loses 9.5\%. This seems to suggest the CNN is more robust -- but the baseline AUC values are different (0.905 for LR vs. 0.970 for CNN). In absolute terms, LR loses 0.114 AUC points and the CNN loses 0.092 points. The CNN starts higher and stays higher, but the drop in cumulative efficiency is meaningful for both models.
+
+Another way to read Table~\ref{tab:auc}: going from $\alpha = 100$ to $\alpha = 0.1$ barely changes AUC for either model (4.9\% for LR, 1.3\% for CNN). Most of the AUC loss is concentrated below $\alpha = 0.1$. This is consistent with the phase transition we observe in convergence speed and variance, and it tells us that the $[0.1, 0.5]$ boundary is not just a threshold for speed and stability -- it is also the point where cumulative training efficiency starts to meaningfully degrade.
+
+\subsection{Distribution-Level Heterogeneity (JSD)}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.75\linewidth]{results/figures/jsd_vs_alpha_logreg.png}
+  \caption{Mean pairwise JSD between client label distributions vs. $\alpha$. The values are the same for both models since they use the same data partitions.}
+  \label{fig:jsd}
+\end{figure}
+
+Figure~\ref{fig:jsd} and Table~\ref{tab:calibration} together show that JSD decreases from $0.848$ at $\alpha = 0.01$ to $0.003$ at $\alpha = 100$, confirming that $\alpha$ controls heterogeneity monotonically. The extremely small standard deviation at $\alpha = 100$ (less than $0.0001$) shows that near-IID conditions are very stable across seeds. At $\alpha = 0.01$, the standard deviation is $0.044$, meaning that different seeds can produce partitions that vary noticeably in how heterogeneous they are. This seed-level variation in the partition itself -- not just in the training dynamics -- is part of what creates the stochastic failure mode.
+
+\subsection{Composite Stability Index}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/stability_vs_alpha_logreg.png}
+    \caption{LR}
+  \end{subfigure}
+  \begin{subfigure}[b]{0.49\linewidth}
+    \includegraphics[width=\linewidth]{results/figures/stability_vs_alpha_cnn.png}
+    \caption{CNN}
+  \end{subfigure}
+  \caption{Composite stability index $\Psi$ vs. $\alpha$.}
+  \label{fig:stability}
+\end{figure}
+
+The stability index $\Psi$ summarizes accuracy, convergence speed, and variance into one number. For LR, $\Psi$ drops from $0.975$ at $\alpha = 100$ to $0.521$ at $\alpha = 0.01$. For the CNN, the drop is larger: from $0.981$ to $0.184$.
+
+Interestingly, the CNN has a lower $\Psi$ at $\alpha = 0.01$ than LR ($0.184$ vs. $0.521$), even though the CNN achieves higher final accuracy. This is because $\Psi$ also penalizes slow convergence, and the CNN takes 49.5 rounds to converge compared to 20.5 for LR. If we used final accuracy alone to compare, we would incorrectly conclude that the CNN handles heterogeneity better. The stability index gives a more complete picture.
+
+\subsection{Summary of Key Metrics}
+
+Table~\ref{tab:summary} summarizes the main results. The convergence round for LR at $\alpha = 0.01$ is marked with $\dagger$ because it is the mean over only 2 seeds (seed 123 never converged). The CNN at $\alpha = 0.01$ is marked with $\ddagger$ because 2 of 3 seeds only reached the target at rounds 49-50, right at the budget limit.
+
+\begin{table}[t]
+\centering
+\caption{Key metrics vs. $\alpha$, mean $\pm$ std (3 seeds). $\dagger$: mean over 2 seeds only. $\ddagger$: 2 of 3 seeds converged at rounds 49-50.}
+\label{tab:summary}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+$\alpha$ & Final Acc. & Conv. Round & Variance & $\Psi$ \\
+\midrule
+\multicolumn{5}{c}{\textit{Logistic Regression}} \\
+\midrule
+0.01  & $0.837 \pm 0.029$ & $20.5 \pm 12.0^\dagger$ & $5.4\text{e-}3 \pm 1.8\text{e-}3$ & $0.521 \pm 0.459$ \\
+0.05  & $0.860 \pm 0.004$ & $14.0 \pm 6.6$          & $2.6\text{e-}3 \pm 1.7\text{e-}3$ & $0.849 \pm 0.050$ \\
+0.1   & $0.886 \pm 0.005$ & $3.0 \pm 1.0$           & $1.6\text{e-}3 \pm 0.9\text{e-}3$ & $0.941 \pm 0.011$ \\
+0.5   & $0.918 \pm 0.002$ & $1.0 \pm 0.0$           & $7.3\text{e-}5 \pm 1.4\text{e-}5$ & $0.971 \pm 0.000$ \\
+1.0   & $0.923 \pm 0.002$ & $1.0 \pm 0.0$           & $1.2\text{e-}5 \pm 2.9\text{e-}6$ & $0.974 \pm 0.001$ \\
+100   & $0.926 \pm 0.001$ & $1.0 \pm 0.0$           & $1.1\text{e-}5 \pm 1.7\text{e-}7$ & $0.975 \pm 0.000$ \\
+\midrule
+\multicolumn{5}{c}{\textit{Small CNN}} \\
+\midrule
+0.01  & $0.980 \pm 0.002$ & $49.5 \pm 0.7^\ddagger$ & $2.1\text{e-}2 \pm 1.9\text{e-}3$ & $0.184 \pm 0.162$ \\
+0.05  & $0.983 \pm 0.003$ & $25.0 \pm 11.3$         & $5.9\text{e-}3 \pm 1.0\text{e-}3$ & $0.514 \pm 0.453$ \\
+0.1   & $0.987 \pm 0.002$ & $12.7 \pm 4.7$          & $2.2\text{e-}3 \pm 1.1\text{e-}3$ & $0.902 \pm 0.042$ \\
+0.5   & $0.991 \pm 0.001$ & $4.7 \pm 0.6$           & $2.3\text{e-}4 \pm 7.8\text{e-}5$ & $0.971 \pm 0.004$ \\
+1.0   & $0.991 \pm 0.000$ & $4.3 \pm 0.6$           & $7.4\text{e-}5 \pm 1.7\text{e-}5$ & $0.974 \pm 0.004$ \\
+100   & $0.992 \pm 0.000$ & $3.3 \pm 0.6$           & $4.2\text{e-}5 \pm 1.8\text{e-}6$ & $0.981 \pm 0.004$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Phase Transition in Convergence Behavior}
+
+Looking at all the metrics together, there is a clear transition region around $\alpha \in [0.1, 0.5]$. Above this range, FedAvg works well: accuracy is close to IID levels, convergence is fast, and variance is low. Below it, all three dimensions degrade sharply at the same time.
+
+For LR, 88\% of the total accuracy degradation is concentrated between $\alpha = 0.5$ and $\alpha = 0.01$. For the CNN, the variance increases by $10\times$ just between $\alpha = 0.5$ and $\alpha = 0.1$. The AUC data from Table~\ref{tab:auc} reinforces this: going from $\alpha = 100$ to $\alpha = 0.1$ barely moves the AUC, but the step to $\alpha = 0.05$ drops it by 3.5-4.7 more points for both models.
+
+In terms of JSD, this transition corresponds to $\overline{\mathrm{JSD}}$ crossing from 0.386 ($\alpha = 0.5$) to 0.729 ($\alpha = 0.1$). This gives a more interpretable threshold: FedAvg seems to remain stable when $\overline{\mathrm{JSD}} \lesssim 0.4$, and starts to break down when $\overline{\mathrm{JSD}} \gtrsim 0.7$. Translating from $\overline{\mathrm{JSD}}$ to effective class count: the threshold corresponds to roughly $\bar{C}_{\mathrm{eff}} \approx 3$-$6$ classes per client. When clients on average see fewer than 3-4 classes, convergence becomes unreliable.
+
+This is consistent with theoretical bounds on gradient divergence in FL~\citep{karimireddy2020}, which predict that performance should degrade faster than linearly as local and global optima diverge. Our experiments provide an empirical curve that locates where this non-linear degradation starts, which the theory alone does not tell you.
+
+\subsection{Convex vs. Non-Convex Behavior Under Extreme Heterogeneity}
+
+LR and CNN respond to extreme non-IID in different ways. LR converges slowly but consistently: it always makes some progress, just slowly. The CNN oscillates heavily at first but eventually reaches higher accuracy.
+
+This difference comes from the loss landscape. LR has a convex objective, which means that even if clients train in different directions, the average of their updates still tends to move the global model toward the global optimum -- progress is slow but monotone. The CNN has a non-convex objective where local optima can be very far from the global one. When clients are pulling in completely different directions, the average can sometimes make things worse instead of better, which is what leads to the catastrophic regression we observed.
+
+This also shows why final accuracy alone is not enough to compare the two models. If we only looked at final accuracy, we might think the CNN handles heterogeneity fine (97.98\% vs.\ 99.16\%). But the stability index $\Psi$ tells a very different story: $\Psi = 0.184$ for the CNN vs. $\Psi = 0.521$ for LR at $\alpha = 0.01$. The CNN is actually less reliable under extreme non-IID, even though it eventually gets higher accuracy. The AUC data confirms this: both models lose about 9-13\% of their cumulative efficiency, but the CNN's low $\Psi$ shows it pays that cost in a much more volatile way.
+
+A practically important point here is about what metric you should care about in deployment. If you have 50 communication rounds available and just want the best endpoint, the CNN wins. If you have a tighter communication budget -- say, 15 rounds -- then at $\alpha = 0.01$ the CNN may still be climbing chaotically while LR has already converged. Convergence speed and stability matter as much as final accuracy in real FL deployments where communication is expensive.
+
+\subsection{Catastrophic Regression}
+
+The accuracy collapse we observed in the CNN at $\alpha = 0.01$ (seed 42, rounds 34-37) deserves a closer look. The model drops about 10 percentage points in a single round and then recovers over the next 4-5 rounds. The drift spike at round 36 ($\bar{\delta} = 1.048$ vs.\ a surrounding average of about 0.45) confirms that the clients sent updates that were particularly conflicting in that round.
+
+We believe this happened because of an unlucky alignment of mini-batches across clients in that round, which created unusually large and opposing gradient directions. The FedAvg weighted average of those updates moved the global model into a bad region of the loss landscape. Because the CNN is non-convex, this kind of jump is possible -- there is no guarantee that the average of locally-taken gradient steps will move the global model in a useful direction.
+
+Two things stand out about this event. First, it is very localized: the drift spike at round 36 is clearly anomalous compared to the surrounding rounds, and the accuracy drops and recovers over just a few rounds, so it is a temporary destabilization rather than a permanent failure. Second, the drift spike \emph{precedes} and coincides with the accuracy drop. This opens up an interesting possibility: if you monitor the drift norm during training, an unusually high drift value could be an early warning that a catastrophic regression is about to happen or is underway, giving you the opportunity to intervene (for example, by discarding the round's updates and re-running it).
+
+As far as we know, this kind of mid-training collapse in FL has not been specifically named or documented before. The phenomenon is different from normal round-to-round oscillation because it is a sudden 10 pp drop in a model that was close to converged, not just small fluctuations around a value.
+
+\subsection{Practical Recommendations}
+
+Based on our results, we suggest the following rough guidelines for practitioners using FedAvg:
+\begin{itemize}[leftmargin=*, itemsep=1pt]
+  \item $\alpha \geq 1.0$ (low heterogeneity; $\overline{\mathrm{JSD}} \leq 0.25$, $\bar{C}_{\mathrm{eff}} \geq 7$): FedAvg converges in 1-4 rounds with no issues. No changes needed.
+  \item $0.1 \leq \alpha < 1.0$ (moderate; $0.25 \lesssim \overline{\mathrm{JSD}} \lesssim 0.73$, $\bar{C}_{\mathrm{eff}} \approx 3$-$7$): convergence takes 3-25 rounds and variance starts increasing. FedProx~\citep{li2020} or a drift-aware scheduler could help here.
+  \item $\alpha < 0.1$ (severe; $\overline{\mathrm{JSD}} > 0.73$, $\bar{C}_{\mathrm{eff}} < 3$): FedAvg shows high variance, possible catastrophic regressions, and stochastic failure modes. Methods like SCAFFOLD~\citep{karimireddy2020} are likely necessary. You should also monitor drift norms at each round and consider increasing the communication budget.
+\end{itemize}
+
+Note that these thresholds are based on MNIST experiments. Harder datasets may shift the transition region, but we expect the qualitative pattern -- a JSD-driven phase transition -- to generalize.
+
+\section{Limitations}
+\label{sec:limitations}
+
+\paragraph{Dataset.}
+MNIST is a simple benchmark and the CNN gets close to its accuracy ceiling even at $\alpha = 0.01$. The convergence speed and variance results are likely to hold on harder datasets, but we cannot confirm this without experiments on something like CIFAR-10 or FEMNIST~\citep{caldas2019leaf}, where the task is more difficult and the accuracy ceiling is not reachable even under IID conditions.
+
+\paragraph{Communication budget.}
+50 rounds is enough to characterize most of the regimes we study, but the CNN at $\alpha = 0.01$ runs right up against this limit. More rounds (around 200, as originally planned) would give a cleaner picture of whether all seeds converge under the hardest setting and would let us better characterize the recovery dynamics after a catastrophic regression event.
+
+\paragraph{Hyperparameters.}
+We used batch size 256 to make training feasible on one GPU. Standard FL papers often use smaller batches (10-64). The learning rate of 0.01 was also fixed across all $\alpha$ values, so it may be suboptimal for very low $\alpha$. A lower learning rate might reduce the risk of catastrophic regression at the cost of slower overall convergence.
+
+\paragraph{Single-node simulation.}
+We simulate federation on a single GPU, so we do not capture network latency, stragglers, client dropout, or hardware heterogeneity. These factors can have a significant effect on practical FL systems~\citep{kairouz2021}. Our results describe the idealized synchronous case.
+
+\paragraph{No FedProx comparison.}
+We did not have time to run FedProx experiments. Comparing FedAvg and FedProx across the same $\alpha$ sweep would directly show how much of the degradation can be recovered and is a natural extension of this work.
+
+\section{Future Work}
+\label{sec:future}
+
+Several directions follow naturally from our findings.
+
+\paragraph{FedProx and SCAFFOLD comparison.}
+The most immediate extension is to run FedProx~\citep{li2020} and SCAFFOLD~\citep{karimireddy2020} on the exact same $\alpha$ sweep. This would let us quantify how much of the degradation curve each algorithm recovers and whether the phase-transition boundary shifts under different optimization strategies. We left this out due to time constraints, but the infrastructure to do it is already in place.
+
+\paragraph{Harder datasets.}
+Running the same protocol on CIFAR-10 or FEMNIST~\citep{caldas2019leaf} would test whether the phase transition near $\overline{\mathrm{JSD}} \approx 0.4$-$0.7$ is a MNIST-specific artifact or a more general property of FedAvg. We expect the qualitative shape to hold but the exact threshold may shift, especially for datasets where the model does not saturate at any $\alpha$ value.
+
+\paragraph{Drift-based early warning.}
+The catastrophic regression we observed was accompanied by an anomalous spike in the drift norm. A natural question is whether this spike can be used to predict or prevent the regression. One idea is a drift-based circuit breaker: if the mean drift in a given round exceeds some threshold (say, $2\times$ the rolling average), discard the updates from that round instead of applying them. This would require additional communication but might prevent the sharp accuracy drop.
+
+\paragraph{Adaptive learning rate under high heterogeneity.}
+Fixing the learning rate across all $\alpha$ values is fair for comparison purposes but not optimal. At very low $\alpha$, the conflicting client updates create a very noisy effective gradient, so a lower learning rate might help stability. An interesting experiment would be to find the Pareto-optimal learning rate for each heterogeneity regime and then measure the residual degradation that cannot be explained by the fixed learning rate choice.
+
+\paragraph{Online JSD estimation.}
+In a real FL deployment, you typically do not have access to the client label distributions -- that is the whole point of federated learning. However, JSD could potentially be estimated from the drift norms or the loss trajectories without exposing raw data. If a lightweight JSD proxy could be computed server-side from public information, it could serve as an online heterogeneity monitor that tells the operator which regime they are in and whether to switch from FedAvg to a more robust aggregation strategy.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+In this paper, we studied how FedAvg's convergence behavior changes as a function of data heterogeneity, controlled by the Dirichlet parameter $\alpha$. By running 36 experiments with fixed hyperparameters across 6 values of $\alpha$ and 2 model architectures, and validating each experimental condition with information-theoretic metrics, we found clear evidence of non-linear degradation with a phase transition near $\alpha \in [0.1, 0.5]$.
+
+The main findings are:
+(1) Below the phase transition, convergence speed drops by 15-20$\times$ and round-level variance increases by about 500$\times$ compared to near-IID conditions;
+(2) for capable models on easy datasets like MNIST, final accuracy is a poor indicator of how much heterogeneity matters -- convergence speed, AUC, and variance show the effect much more clearly;
+(3) there is a stochastic failure mode at extreme heterogeneity where the same setup leads to very different outcomes depending on the random data partition;
+(4) we observed and named a \emph{catastrophic regression} phenomenon in the CNN where a near-converged model lost 10 percentage points in one round, linked to an anomalous spike in client drift that could potentially serve as an early warning signal; and
+(5) mean pairwise JSD provides a useful model-independent way to measure heterogeneity and naturally identifies the phase-transition boundary at $\overline{\mathrm{JSD}} \approx 0.4$-$0.7$, corresponding to clients having fewer than about 3-6 effective classes each.
+
+We also introduced a composite stability index $\Psi$ that aggregates accuracy, convergence speed, and variance into a single score. $\Psi$ reveals that the CNN, despite achieving higher final accuracy, is actually less reliable than LR under extreme non-IID ($\Psi = 0.184$ vs. $0.521$ at $\alpha = 0.01$), because it converges more slowly and more erratically.
+
+We hope these results provide a useful empirical baseline for the FL community, and that the diagnostic tools we introduced -- JSD validation, drift tracking, AUC-based efficiency, and the stability index -- help researchers and practitioners better understand and characterize the systems they work with.
+
+\bibliographystyle{abbrvnat}
+\begin{thebibliography}{99}
+
+\bibitem[McMahan et al.(2017)]{mcmahan2017}
+B.~McMahan, E.~Moore, D.~Ramage, S.~Hampson, and B.~A.~y~Arcas.
+Communication-efficient learning of deep networks from decentralized data.
+In \emph{Proceedings of the 20th International Conference on Artificial Intelligence and Statistics (AISTATS)}, volume~54 of \emph{PMLR}, pages 1273--1282, 2017.
+
+\bibitem[Li et al.(2020)]{li2020}
+T.~Li, A.~K.~Sahu, M.~Zaheer, M.~Sanjabi, A.~Talwalkar, and V.~Smith.
+Federated optimization in heterogeneous networks.
+In \emph{Proceedings of Machine Learning and Systems (MLSys)}, volume~2, pages 429--450, 2020.
+
+\bibitem[Karimireddy et al.(2020)]{karimireddy2020}
+S.~P.~Karimireddy, S.~Kale, M.~Mohri, S.~Reddi, S.~Stich, and A.~T.~Suresh.
+SCAFFOLD: Stochastic controlled averaging for federated learning.
+In \emph{Proceedings of the 37th International Conference on Machine Learning (ICML)}, volume 119 of \emph{PMLR}, pages 5132--5143, 2020.
+
+\bibitem[Reddi et al.(2021)]{reddi2021}
+S.~J.~Reddi, Z.~Charles, M.~Zaheer, Z.~Garrett, K.~Rush, J.~Kone\v{c}n\'{y},
+S.~Kumar, and H.~B.~McMahan.
+Adaptive federated optimization.
+In \emph{Proceedings of the 9th International Conference on Learning Representations (ICLR)}, 2021.
+
+\bibitem[Kairouz et al.(2021)]{kairouz2021}
+P.~Kairouz, H.~B.~McMahan, B.~Avent, A.~Bellet, M.~Bennis, A.~N.~Bhagoji,
+K.~Bonawitz, Z.~Charles, G.~Cormode, R.~Cummings, et al.
+Advances and open problems in federated learning.
+\emph{Foundations and Trends in Machine Learning}, 14(1--2):1--210, 2021.
+
+\bibitem[Li et al.(2022)]{li2022survey}
+Q.~Li, Z.~Diao, Q.~Chen, and B.~He.
+Federated learning on non-IID data silos: An experimental study.
+In \emph{Proceedings of the 38th IEEE International Conference on Data Engineering (ICDE)}, pages 965--978, 2022.
+
+\bibitem[Hsieh et al.(2020)]{hsieh2020quagmire}
+K.~Hsieh, A.~Phanishayee, O.~Mukherjee, and P.~B.~Gibbons.
+The non-IID data quagmire of decentralized machine learning.
+In \emph{Proceedings of the 37th International Conference on Machine Learning (ICML)}, volume 119 of \emph{PMLR}, pages 4387--4398, 2020.
+
+\bibitem[Zhao et al.(2018)]{zhao2018}
+Y.~Zhao, M.~Li, L.~Lai, N.~Saunshi, D.~Xu, and A.~Talwalkar.
+Federated learning with non-IID data.
+\emph{arXiv preprint arXiv:1806.00582}, 2018.
+
+\bibitem[Yurochkin et al.(2019)]{yurochkin2019bayesian}
+M.~Yurochkin, M.~Agarwal, S.~Ghosh, K.~Greenewald, N.~H.~Hoang, and
+Y.~Khazaeni.
+Bayesian nonparametric federated learning of neural networks.
+In \emph{Proceedings of the 36th International Conference on Machine Learning (ICML)}, volume~97 of \emph{PMLR}, pages 7252--7261, 2019.
+
+\bibitem[Caldas et al.(2019)]{caldas2019leaf}
+S.~Caldas, S.~M.~K.~Duddu, P.~Wu, T.~Li, J.~Kone\v{c}n\'{y}, H.~B.~McMahan,
+V.~Smith, and A.~Talwalkar.
+LEAF: A benchmark for federated settings.
+\emph{arXiv preprint arXiv:1812.01097}, 2019.
+
+\bibitem[LeCun et al.(1998)]{lecun1998}
+Y.~LeCun, L.~Bottou, Y.~Bengio, and P.~Haffner.
+Gradient-based learning applied to document recognition.
+\emph{Proceedings of the IEEE}, 86(11):2278--2324, 1998.
+
+\end{thebibliography}
+
+\end{document}

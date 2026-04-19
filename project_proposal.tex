@@ -1,0 +1,189 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{setspace}
+\usepackage{natbib}
+
+\setstretch{1.1}
+
+\title{
+Quantifying Convergence Degradation in Federated Learning under Controlled Non-IID Client Heterogeneity}
+
+\author{
+Aaron R. Beschorner Lira\\
+University of Florida\\
+aaron.beschorner@ufl.edu
+}
+
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction and Motivation}
+
+Federated Learning (FL) has become a paradigm that can be used when decentralizing model training, without having to keep raw data in a centralized location. In place of aggregate datasets, FL aggregates model updates among distributed clients. The classic method of FedAvg algorithm presented by McMahan et al. \cite{mcmahan2017} has shown that decentralized optimization could be competitive without substantial communication costs.
+
+Nevertheless, one basic issue of federated learning is the statistical heterogeneity. In practice, clients do not have data that is of the same distribution. Rather, there is generally non-IID of data among users. Although this has been widely recognized in the literature \cite{kairouz2021}, quantitative association between the heterogeneity, as far as convergence degradation is concerned, has not been adequately characterized in controlled experimental conditions.
+
+Numerous papers of federated learning show that non-IID data negatively affects convergence, but they tend to change more than one hyperparameter at a time or test heterogeneous systems without conditioning on the data distribution shift itself. Consequently, it turns out that the amount of performance decline that is induced by controlled heterogeneity alone is hard to quantify accurately.
+
+The suggested project is a systematic experimental research project that isolates and quantifies convergence degradation as a variable of controlled non-IID client heterogeneity. Instead of offering a new algorithm, one of the contributions is an empirical characterization of the deterioration of the convergence speed and stability with increasingly large distribution skew.
+
+\section{Related Work}
+
+The first version of federated learning optimization was presented in the work of FedAvg \cite{mcmahan2017}, in which local model updates are averaged among clients. Although FedAvg works well in IID settings, it has been noted to deviate or become very sluggish under non-IID data. 
+
+Li et al. proposed FedProx \cite{li2020} that inserts a proximal term to reduce the client drift due to heterogeneity. The control variates were proposed in Scaffold \cite{karimireddy2020} to address the local update bias. Reddi et al. suggested adaptive federated optimization algorithms that vary the dynamics of learning on a round-by-round basis.
+
+Kairouz et al. have listed statistical heterogeneity as one of the open problems to FL \cite{kairouz2021}. In spite of this appreciation, the majority of works are based on algorithmic mitigation, but are not directly measuring degradation patterns of controlled heterogeneity regimes. Several experimental papers approximate non-IID by putting labels that are not evenly spread on clients. 
+
+Nevertheless, the heterogeneity parameter is not always dealt with as a continuous one, but it is categorical. As an example, experiments are often conducted with comparison of IID vs non-IID, but no analysis of intermediate levels of skew takes place in a systematic manner.
+
+This proposal will address this gap by proposing control and parameterized heterogeneity levels and explicitly measure the convergence metrics as a function of the strength of the distribution shift.
+
+\section{Research Question and Novel Contribution}
+
+The research question of this work is:
+
+\begin{quote}
+How does convergence behavior degrade as a continuous function of controlled non-IID client heterogeneity in federated learning?
+\end{quote}
+
+The novelty of this work lies in three aspects:
+
+\begin{enumerate}
+    \item \textbf{Controlled Heterogeneity Parameterization.} This project uses a tunable parameter of heterogeneity (e.g. Dirichlet concentration parameter $\alpha$) which is in place of binary IID versus non-IID comparisons, which permits systematic skew of labels.
+    
+    \item \textbf{Quantitative Degradation Curves.} The convergence speed, variance between rounds, final accuracy, and stability measures between multiple heterogeneity regimes will be measured in the project. The objective is to generate degradation curves which clearly demonstrate the performance as the heterogeneity increases.
+    
+    \item \textbf{Isolation of Statistical Effects.} The hyperparameters will not change between experiments. The decisions to be made for learning rate, batch size, number of communication rounds, and the local epochs will be constant. This will make sure that the differences that are seen can only be attributed to heterogeneity.
+\end{enumerate}
+
+Although other studies put forward methods of mitigation, this study is concerned with measurement and characterization. Through strictly separating the statistical aspect, the outcomes can serve a better point of reference in determining the future enhancements of the alleviation of algorithms.
+
+\section{Methodology}
+
+\subsection{Dataset and Model}
+
+To maintain clarity and feasibility within the semester timeline, experiments will use:
+
+\begin{itemize}
+    \item \textbf{Dataset:} MNIST.
+    \item \textbf{Model:} Logistic regression and a small convolutional neural network.
+    \item \textbf{Clients:} 10–20 simulated clients.
+    \item \textbf{Baseline Algorithm:} FedAvg \cite{mcmahan2017}.
+\end{itemize}
+
+If time permits, FedProx \cite{li2020} will be included as a mitigation comparison.
+
+\subsection{Heterogeneity Simulation}
+
+Client data partitions will be generated using a Dirichlet distribution over class labels. The concentration parameter $\alpha$ will control the degree of heterogeneity:
+
+\begin{itemize}
+    \item Large $\alpha$ $\rightarrow$ nearly IID distribution.
+    \item Small $\alpha$ $\rightarrow$ highly skewed distributions.
+\end{itemize}
+
+Multiple values of $\alpha$ will be evaluated to produce a continuous degradation profile.
+
+\subsection{Fixed Hyperparameters}
+
+To ensure comparability across regimes:
+
+\begin{itemize}
+    \item Learning rate: fixed.
+    \item Batch size: fixed.
+    \item Local epochs per round: fixed.
+    \item Communication rounds: approximately 200.
+\end{itemize}
+
+All runs will be repeated with multiple random seeds to account for variance.
+
+\subsection{Evaluation Metrics}
+
+The following metrics will be recorded:
+
+\begin{itemize}
+    \item Global test accuracy over communication rounds.
+    \item Convergence rate (rounds to reach target accuracy).
+    \item Variance of global accuracy across rounds.
+    \item Final test accuracy after 200 rounds.
+\end{itemize}
+
+Plots will be generated to visualize degradation as a function of $\alpha$.
+
+\section{Expected Results and Hypotheses}
+
+It is hypothesized that:
+
+\begin{enumerate}
+    \item Convergence speed decreases monotonically as heterogeneity increases.
+    \item Variance across communication rounds increases under higher skew.
+    \item Final model accuracy deteriorates non-linearly rather than linearly.
+\end{enumerate}
+
+An interesting possibility is that degradation may exhibit threshold behavior, where performance drops sharply below a certain $\alpha$ value. If observed, this would provide deeper insight into the stability boundaries of FedAvg.
+
+\section{Feasibility and Timeline}
+
+This project is feasible within the semester because:
+
+\begin{itemize}
+    \item MNIST is computationally lightweight.
+    \item Client simulation can be implemented locally.
+    \item FedAvg implementation is straightforward.
+\end{itemize}
+
+The timeline is structured as follows:
+
+\begin{itemize}
+    \item Weeks 1-2: Implement baseline FedAvg and data partitioning.
+    \item Weeks 3-4: Run experiments across heterogeneity regimes.
+    \item Week 5: Analyze results and generate plots.
+    \item Final weeks: Prepare presentation and paper.
+\end{itemize}
+
+\section{Broader Impact and Significance}
+
+It is important to know the implications of statistical heterogeneity on convergence in connection to real-life deployments of federated systems. The non-IID data is inherent in the applications of healthcare, finance, and mobile devices. In the event that convergence degradation can be measured in a systematic fashion, then it will offer greater basis to the developments of algorithms. 
+
+Instead of offering yet another version of optimization, the work has its contribution in elucidating the empirical behavior of an extensively used baseline under controlled settings. This clarity will be useful to theoretical and applied researchers.
+
+\section{Conclusion}
+
+This proposal details an experimental research that aims at measuring the convergence degradation in federated learning in controlled non-IID client heterogeneity. The project should be able to give quantifiable degradation curves that explain the performance-heterogeneity scalability by parameterizing skew of the distribution and isolate statistical effects. 
+
+The paper adds an empirical form to a recognized open problem in federated learning. By conducting a series of experiments and a meticulous control of the variables, this study aims at reinforcing the knowledge of federated optimization dynamics.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{mcmahan2017}
+Brendan McMahan et al.
+Communication-efficient learning of deep networks from decentralized data.
+Artificial Intelligence and Statistics, 2017.
+
+\bibitem{li2020}
+Tian Li et al.
+Federated optimization in heterogeneous networks.
+Proceedings of Machine Learning and Systems, 2020.
+
+\bibitem{karimireddy2020}
+Sai Praneeth Karimireddy et al.
+Scaffold: Stochastic controlled averaging for federated learning.
+ICML, 2020.
+
+\bibitem{kairouz2021}
+Peter Kairouz et al.
+Advances and open problems in federated learning.
+Foundations and Trends in Machine Learning, 2021.
+
+\end{thebibliography}
+
+\end{document}
